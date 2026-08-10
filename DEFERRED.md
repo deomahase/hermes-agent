@@ -3,7 +3,29 @@
 Found while working the A–D scope. **Not acted on**, per instruction. Recorded
 here only so they are not lost.
 
-## 0. BLOCKER: the gateway cannot be restarted by the agent (HIGH — blocks item 1)
+## 0. RESOLVED — gateway self-restart (was: blocker)
+
+The 17:18 restart succeeded via the sanctioned `/restart` slash command, which
+under launchd takes `request_restart(via_service=True)` → drain → **exit 75** →
+supervisor respawn (`gateway/slash_commands.py:1609-1632`,
+`gateway/restart.py:60`). PID 93250 (Aug 4) → PID 64675 (17:18:30), banner
+confirmed.
+
+My earlier conclusion that this "requires a shell outside the gateway process
+tree" was **wrong**, and needlessly heavy. The blocked paths (`launchctl`,
+detached `setsid`/`subprocess`, `hermes gateway restart` from a descendant) are
+blocked because they SIGTERM the agent's own process group and race the
+respawn. Exit-75 has neither property. The guards were pointing at the right
+door the whole time.
+
+Item F now exposes that same path programmatically
+(`GatewayRunner.reload_code_if_drifted`), so future reloads do not wait on a
+human. **Caveat: item F cannot bootstrap itself** — a process must already be
+running code that contains it. The first restart onto `05df3319a9` still needs
+`/restart`; from there forward, self-restart is available.
+
+## 1. The running gateway does not contain the fix it was supposed to have (HIGH)
+
 
 Item 1 (restart + verify the startup SHA banner) **could not be completed from
 inside the gateway process**. Five distinct paths were attempted; every one is
@@ -49,22 +71,19 @@ be invoked from outside the gateway.
 commit `953632dd91`. Items 2–4 were not started, per the standing instruction
 that they are meaningless on an unverified deploy.
 
-## 1. The running gateway does not contain the fix it was supposed to have (HIGH)
+## 1. RESOLVED — stale running process (was: HIGH)
 
-The gateway process (PID 93250 at time of writing) started **Tue Aug 4
-20:53:08**. The fix commit is dated **Fri Aug 7 15:01:08**. The process is
-therefore running code ~3 days older than the fix, which is why the 11:05 and
-12:20 failures still produced the pre-fix behaviour: `agent/anthropic_adapter.py`
-was patched on disk but never loaded into the live process.
+The gateway process (PID 93250) started **Tue Aug 4 20:53:08**; the fix commit
+is dated **Fri Aug 7 15:01:08**. It ran ~3 days of pre-fix code, which is why
+the 11:05 and 12:20 failures reproduced the original behaviour:
+`agent/anthropic_adapter.py` was patched on disk but never loaded.
 
-This is the direct cause of the incident recurring after it was "fixed", and it
-is exactly what item D (startup SHA logging) makes visible going forward.
-Restarting the gateway resolves it. Noted here because the underlying issue —
+Cleared by the 17:18 restart (PID 64675). The underlying class of problem —
 *a long-lived gateway silently serving stale code with no operator signal* — is
-broader than item D and deserves its own treatment (e.g. a periodic
-deployed-SHA-vs-HEAD drift warning, not just a one-shot startup line).
+now covered by **item E** (periodic drift warning), which is the treatment this
+entry originally called for.
 
-## 2. Branch divergence: HEAD is not an ancestor of `main` (MEDIUM)
+## 2. RESOLVED — branch divergence (was: MEDIUM)
 
 - `main` = `ebff34b8277d260dbff5c536ec9c107563320b33`
 - working branch `fix/provider-error-classification` HEAD = `2deec3320013de8c9271f677680636f8bbc712ea`
@@ -78,9 +97,12 @@ between them touches exactly one file:
 (+23/-12).
 
 So `ebff34b827` is **NOT** in the current HEAD's history (`git merge-base
---is-ancestor` returns false), and HEAD is **not** an ancestor of `main`. The
-two lines need reconciling before either is merged, or the test-file delta will
-resurface as a conflict. Not touched here (out of scope: no branch surgery).
+--is-ancestor` returns false), and HEAD was **not** an ancestor of `main`.
+the two lines needed reconciling before either was merged, or the test-file
+delta would resurface as a conflict.
+
+**Reconciled** in item 1 (merge `cb2f5d9c84`): the two siblings are joined and
+`main` now carries both. See the report for the topology.
 
 ## 3. `gateway.error.log` is 152 MB (LOW, but growing)
 
