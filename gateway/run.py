@@ -58,6 +58,7 @@ from gateway.session_quarantine import (
     SessionFailureTracker,
     quarantine_session_file,
 )
+from gateway.deployment_drift import DeploymentDriftGuard
 from agent.conversation_compression import (
     COMPACTION_STATUS,
     COMPRESSION_RETRY_CONTEXT_REDUCED_STATUS_TEMPLATE,
@@ -11062,7 +11063,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # Deployment provenance, logged before anything can fail: a long-lived
         # gateway can outlive several commits, and "which code is actually
         # running" must be answerable from the log alone. (Item D)
-        _log_deployed_commit_sha()
+        #
+        # Item E: capture the SHA ONCE here and hold it for the life of the
+        # process. The drift guard compares this in-memory value against
+        # on-disk HEAD later; re-resolving it per check would compare HEAD to
+        # itself and could never fire.
+        self._running_commit_sha = _log_deployed_commit_sha()
         # Enable faulthandler for stack dumps on freezes/crashes (#70344).
         # Falls back to a log file when sys.stderr is None (Windows VBS /
         # pythonw / detached service) — otherwise the gateway would die
@@ -11882,6 +11888,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         # Start background session expiry watcher to finalize expired sessions
         self._spawn_supervised(self._session_expiry_watcher, "session_expiry_watcher")
+
+        # Item E: deployment drift guard. Warns when on-disk HEAD advances past
+        # the commit this process loaded — the exact blind spot that let a
+        # 3-day-stale gateway serve an already-fixed bug on 2026-08-10.
+        self._spawn_supervised(
+            self._deployment_drift_watcher, "deployment_drift_watcher"
+        )
 
         # Stall watchdog: pending inbound + stale agent activity → warn user
         # to /new (does not kill the turn; see agent.session_stall_timeout).
@@ -18432,40 +18445,61 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 agent_result
             )
             _err_str_for_classify = str(agent_result.get("error", "")).lower()
-            # Use specific multi-word phrases (not bare "exceed" or "token")
-            # to avoid false positives on transient errors like "rate limit
-            # exceeded" or "invalid auth token". Matches run_agent.py's
-            # own context-length classifier.
-            is_context_overflow_failure = agent_failed_early and (
-                bool(agent_result.get("compression_exhausted"))
-                or any(p in _err_str_for_classify for p in (
-                    "context length", "context size", "context window",
-                    "maximum context", "token limit", "too many tokens",
-                    "reduce the length", "exceeds the limit",
-                    "request entity too large", "prompt is too long",
-                    "payload too large", "input is too long",
-                ))
-                or ("400" in _err_str_for_classify and len(history) > 50)
-            )
             # A malformed-payload 4xx is TERMINAL and DETERMINISTIC: the
             # assembled message array itself is invalid, so persisting the
             # transcript re-sends the same poisoned history on the next turn
             # and the session fails identically until it is manually reset.
             # This is what turned one bad content block into a wedged session
             # that only `/reset` could clear. It is emphatically not
-            # "transient" — and it is not context overflow either, so the
-            # branch above does not catch it.
-            is_terminal_payload_failure = agent_failed_early and (
-                not is_context_overflow_failure
-            ) and any(p in _err_str_for_classify for p in (
-                "non-whitespace text",
-                "invalid_request_error",
-                "text content blocks must contain",
-                "messages: ",
-                "tool_use ids were found without",
-                "unexpected role",
-                "must be a non-empty array",
-            ))
+            # "transient" — and it is NOT context overflow.
+            #
+            # ORDER MATTERS (2026-08-10 mislabel). This must be evaluated
+            # BEFORE the context-overflow test, not after it. The overflow test
+            # ends with a catch-all heuristic — any error containing "400" on a
+            # session longer than 50 messages — which happily swallows a
+            # malformed-payload 400. Because the payload test used to be gated
+            # on `not is_context_overflow_failure`, that heuristic won the race
+            # and every payload 400 on a long session was logged as
+            # "Skipping transcript persistence for context-overflow failure".
+            # That is what the 11:05 and 12:20 log lines actually said, and it
+            # sent anyone reading them hunting a size problem on a session
+            # whose real fault was one whitespace-only text block.
+            #
+            # Both branches skip transcript persistence, so the BEHAVIOUR was
+            # right and only the LABEL was wrong — which is precisely why it
+            # survived: the misdiagnosis cost debugging time, not data.
+            is_terminal_payload_failure = agent_failed_early and any(
+                p in _err_str_for_classify for p in (
+                    "non-whitespace text",
+                    "invalid_request_error",
+                    "text content blocks must contain",
+                    "messages: ",
+                    "tool_use ids were found without",
+                    "unexpected role",
+                    "must be a non-empty array",
+                )
+            )
+            # Use specific multi-word phrases (not bare "exceed" or "token")
+            # to avoid false positives on transient errors like "rate limit
+            # exceeded" or "invalid auth token". Matches run_agent.py's
+            # own context-length classifier.
+            is_context_overflow_failure = (
+                agent_failed_early
+                # A recognised payload fault is never overflow, however long
+                # the session is. This exclusion is what fixes the mislabel.
+                and not is_terminal_payload_failure
+                and (
+                    bool(agent_result.get("compression_exhausted"))
+                    or any(p in _err_str_for_classify for p in (
+                        "context length", "context size", "context window",
+                        "maximum context", "token limit", "too many tokens",
+                        "reduce the length", "exceeds the limit",
+                        "request entity too large", "prompt is too long",
+                        "payload too large", "input is too long",
+                    ))
+                    or ("400" in _err_str_for_classify and len(history) > 50)
+                )
+            )
             if is_context_overflow_failure:
                 logger.info(
                     "Skipping transcript persistence for context-overflow "
@@ -24005,6 +24039,101 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             home_display,
         )
         return hashlib.sha256(repr(key_tuple).encode("utf-8")).hexdigest()
+
+    def reload_code_if_drifted(self, *, force: bool = False) -> str:
+        """Item F: agent-initiated code reload via the sanctioned exit-75 path.
+
+        Closes the second half of the 2026-08-10 outage: the stale process was
+        one problem, but needing a human at a shell to clear it is what kept a
+        fixed bug undeployed. This routes through the SAME in-process mechanism
+        ``/restart`` uses — ``request_restart(via_service=True)`` drains active
+        work, then exits 75 so launchd/systemd respawns with the new code.
+
+        It deliberately does NOT shell out, call ``launchctl``, or spawn a
+        detached helper. Those paths are blocked because they make an agent
+        SIGTERM its own process group and race the respawn; exit-75 has neither
+        property, which is why this extends the sanctioned path instead of
+        defeating the guard.
+
+        Refused unless supervised, drifted, and outside the rate limit — see
+        ``gateway.self_restart.evaluate_self_restart``. Returns a one-line
+        result; the restart itself is asynchronous.
+        """
+        from gateway.restart import (
+            is_container_restart_context,
+            is_gateway_supervisor_process,
+        )
+        from gateway.self_restart import (
+            evaluate_self_restart,
+            record_restart_attempt,
+        )
+
+        running = getattr(self, "_running_commit_sha", "") or ""
+        disk = _resolve_deployed_commit_sha()
+        supervised = bool(
+            is_gateway_supervisor_process() or is_container_restart_context()
+        )
+        home = get_hermes_home()
+
+        decision = evaluate_self_restart(
+            running_sha=running,
+            disk_sha=disk,
+            supervised=supervised,
+            hermes_home=home,
+            force=force,
+        )
+        if not decision.allowed:
+            logger.info("Self-restart refused: %s", decision.reason)
+            return decision.explain()
+
+        # Stamp BEFORE restarting: a process that exits cannot record its own
+        # attempt, and a restart that fails to boot must still be rate-limited.
+        record_restart_attempt(home)
+        logger.warning(
+            "Agent-initiated code reload: loaded=%s disk=%s — draining, then "
+            "exiting %d for the service manager.",
+            running[:10], disk[:10], 75,
+        )
+        self.request_restart(detached=False, via_service=True)
+        return decision.explain()
+
+    async def _deployment_drift_watcher(self) -> None:
+        """Item E: periodically warn when on-disk HEAD moves past loaded code.
+
+        The gap this closes: the startup banner (item D) reports the loaded
+        commit exactly once. On 2026-08-10 the process had been running since
+        Aug 4 while the fix sat on disk from Aug 7 — three days with the answer
+        available and nobody looking at a boot log to see it.
+
+        Warn-only by design. Never restarts: self-healing here would convert a
+        misfiring probe into a restart loop.
+        """
+        guard = DeploymentDriftGuard(
+            running_sha=getattr(self, "_running_commit_sha", "") or "",
+            resolve_disk_sha=_resolve_deployed_commit_sha,
+        )
+        self._drift_guard = guard
+
+        while self._running:
+            try:
+                await asyncio.sleep(guard.interval_s)
+                if not self._running:
+                    return
+                status = await asyncio.to_thread(guard.check_and_log)
+                if status.drifted:
+                    # Mirror into runtime status so `hermes status` and the
+                    # dashboard can surface staleness without log archaeology.
+                    try:
+                        from gateway.status import write_runtime_status
+
+                        write_runtime_status(gateway_state="running_stale")
+                    except Exception:
+                        logger.debug("drift status write failed", exc_info=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # A monitoring probe must never take the gateway down.
+                logger.debug("deployment drift check failed", exc_info=True)
 
     def _quarantine_wedged_session(
         self, session_key: str, session_id: str
