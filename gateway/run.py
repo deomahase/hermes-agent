@@ -47,6 +47,17 @@ from datetime import datetime
 from typing import Awaitable, Callable, Dict, Optional, Any, List, Tuple, Union, cast
 
 from agent.async_utils import consume_detached_task_result, safe_schedule_threadsafe
+from gateway.error_envelope import (
+    ErrorClass,
+    ProviderErrorEnvelope,
+    new_incident_id,
+    render_provider_error,
+)
+from gateway.session_quarantine import (
+    QUARANTINE_THRESHOLD,
+    SessionFailureTracker,
+    quarantine_session_file,
+)
 from agent.conversation_compression import (
     COMPACTION_STATUS,
     COMPRESSION_RETRY_CONTEXT_REDUCED_STATUS_TEMPLATE,
@@ -755,22 +766,73 @@ def _extract_gateway_provider_error_type(text: str) -> str:
     return best
 
 
-def _gateway_provider_error_reply(text: str) -> str:
-    """Map raw provider/API errors to a short user-safe reply.
+def _resolve_deployed_commit_sha() -> str:
+    """Return the git SHA of the tree this process is actually executing.
 
-    Every 4xx is TERMINAL and is surfaced with the provider's own message,
-    HTTP status and error type. Credentials never reach chat: *text* has
-    already been through ``_redact_gateway_error`` /
-    ``redact_sensitive_text`` at both call sites, and the extracted provider
-    message is length-capped.
+    Read from the source tree that owns THIS file rather than the process CWD:
+    the gateway is routinely launched from elsewhere, and a CWD-relative answer
+    would report whatever repo the operator happened to be standing in.
 
-    Previously any error that did not match the auth/policy/rate-limit
-    patterns fell through to "the model provider failed after retries" — a
-    string that was wrong three ways at once: it implied the provider was at
-    fault when the request was ours, implied retries had happened when a 400
-    is never retried, and hid the one field that identified the real problem.
-    A payload bug, a billing notice and an invalid key all rendered
-    identically.
+    Reads .git directly — no subprocess, so it cannot hang gateway startup on a
+    slow/locked git invocation. Returns "unknown" on any failure; the startup
+    banner must never be the reason the gateway fails to boot.
+    """
+    try:
+        repo_root = Path(__file__).resolve().parent.parent
+        git_dir = repo_root / ".git"
+
+        # Worktrees/submodules use a .git FILE containing "gitdir: <path>".
+        if git_dir.is_file():
+            content = git_dir.read_text(encoding="utf-8").strip()
+            if content.startswith("gitdir:"):
+                git_dir = Path(content.split(":", 1)[1].strip())
+                if not git_dir.is_absolute():
+                    git_dir = (repo_root / git_dir).resolve()
+
+        head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+
+        if head.startswith("ref:"):
+            ref = head.split(":", 1)[1].strip()
+            ref_path = git_dir / ref
+            if ref_path.is_file():
+                return ref_path.read_text(encoding="utf-8").strip()[:40]
+            # Ref is packed rather than loose.
+            packed = git_dir / "packed-refs"
+            if packed.is_file():
+                for line in packed.read_text(encoding="utf-8").splitlines():
+                    if line.startswith("#") or not line.strip():
+                        continue
+                    parts = line.split(None, 1)
+                    if len(parts) == 2 and parts[1].strip() == ref:
+                        return parts[0].strip()[:40]
+            return "unknown"
+
+        # Detached HEAD: the file holds the SHA itself.
+        return head[:40] if head else "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _log_deployed_commit_sha() -> str:
+    """Log the running commit SHA at startup. One line, by design.
+
+    Deployment drift is invisible until someone correlates a bug against the
+    code that was actually loaded. A long-lived gateway process can outlive
+    several commits, so "what is deployed" must be answerable from the log
+    without trusting the current working tree.
+    """
+    sha = _resolve_deployed_commit_sha()
+    logger.info("Gateway deployed commit SHA: %s", sha)
+    return sha
+
+
+def _classify_gateway_provider_error(text: str) -> "ProviderErrorEnvelope":
+    """Turn a raw provider error body into a structured envelope.
+
+    This function decides *what happened*. It deliberately produces no
+    user-facing prose — that is ``render_provider_error``'s single job. The
+    split is what stops a fourth channel-local fallback string from being
+    born the next time someone adds a surface.
     """
     status = _extract_gateway_http_status(text)
     provider_msg = _extract_gateway_provider_message(text)
@@ -778,58 +840,63 @@ def _gateway_provider_error_reply(text: str) -> str:
 
     # Auth first: most actionable, and its remedy differs from every other 4xx.
     if _GATEWAY_AUTH_ERROR_RE.search(text):
-        detail = f" Provider said: {provider_msg}" if provider_msg else ""
-        return (
-            "⚠️ Provider authentication failed"
-            f"{f' (HTTP {status})' if status else ''}."
-            f"{detail} Check the configured credentials; raw provider details "
-            "are in the gateway logs."
-        )
+        cls = ErrorClass.AUTH
+    elif _GATEWAY_RATE_LIMIT_RE.search(text):
+        cls = ErrorClass.RATE_LIMIT
+    elif _GATEWAY_PROVIDER_POLICY_RE.search(text):
+        cls = ErrorClass.POLICY
+    elif status is not None and 400 <= status < 500:
+        cls = ErrorClass.CLIENT_ERROR
+    elif status is not None and status >= 500:
+        cls = ErrorClass.SERVER_ERROR
+    elif status is None:
+        # No HTTP response at all: connection error, DNS, timeout. Calling this
+        # "unclassified" would be a lie — we know it never reached the provider.
+        cls = ErrorClass.TRANSPORT
+    else:
+        cls = ErrorClass.UNCLASSIFIED
 
-    if _GATEWAY_RATE_LIMIT_RE.search(text):
-        detail = f" Provider said: {provider_msg}" if provider_msg else ""
-        return (
-            "⏱️ The model provider is rate-limiting or usage-capping requests"
-            f"{f' (HTTP {status})' if status else ''}."
-            f"{detail}"
-        )
+    # Only the unclassified path is REQUIRED to carry an incident id, but
+    # minting one for every failure means any reply can be tied to its log
+    # record. Cheap, and it costs nothing when unused.
+    incident_id = new_incident_id()
 
-    if _GATEWAY_PROVIDER_POLICY_RE.search(text):
-        detail = f" Provider said: {provider_msg}" if provider_msg else ""
-        return (
-            "⚠️ The model provider rejected the request on policy grounds"
-            f"{f' (HTTP {status})' if status else ''}."
-            f"{detail} Check gateway logs for details or try rephrasing."
-        )
-
-    # Any other 4xx: terminal, our fault, and the provider's message names it.
-    if status is not None and 400 <= status < 500:
-        bits = [f"⚠️ Request rejected by the provider (HTTP {status}"]
-        bits.append(f", {err_type})" if err_type else ")")
-        head = "".join(bits)
-        if provider_msg:
-            return (
-                f"{head}: {provider_msg}\n"
-                "This is a terminal error — not retried. Full details "
-                "including the request ID are in the gateway logs."
-            )
-        return (
-            f"{head}. This is a terminal error — not retried. "
-            "Full details are in the gateway logs."
-        )
-
-    if status is not None and status >= 500:
-        detail = f" Provider said: {provider_msg}" if provider_msg else ""
-        return (
-            f"⚠️ The model provider returned a server error (HTTP {status}) "
-            f"after retries.{detail} Check gateway logs for diagnostics."
-        )
-
-    detail = f" Provider said: {provider_msg}" if provider_msg else ""
-    return (
-        "⚠️ The model provider call failed."
-        f"{detail} Raw provider details are in the gateway logs."
+    return ProviderErrorEnvelope(
+        error_class=cls,
+        http_status=status,
+        provider_message=provider_msg,
+        error_type=err_type,
+        incident_id=incident_id,
     )
+
+
+def _gateway_provider_error_reply(text: str) -> str:
+    """Classify a raw provider error and render it for chat.
+
+    Thin seam by design: classify → log → render. All user-facing wording
+    lives in ``gateway/error_envelope.py``; this function must never grow an
+    inline failure string of its own.
+
+    Credentials never reach chat: *text* has already been through
+    ``_redact_gateway_user_facing_secrets`` / ``redact_sensitive_text`` at both
+    call sites, and ``_extract_gateway_provider_message`` redacts
+    unconditionally.
+    """
+    envelope = _classify_gateway_provider_error(text)
+
+    # The incident id is only useful if it appears on BOTH sides. Log it with
+    # the full raw context the chat reply intentionally omits. Redact here too:
+    # one call site passes the RAW body, and logs are pasted into chat.
+    logger.error(
+        "Provider failure [%s] class=%s http_status=%s error_type=%s raw=%s",
+        envelope.incident_id,
+        envelope.error_class.value,
+        envelope.http_status,
+        envelope.error_type or "-",
+        _redact_gateway_user_facing_secrets(str(text))[:2000],
+    )
+
+    return render_provider_error(envelope)
 
 
 _GATEWAY_PROVIDER_ERROR_SHAPE_RE = re.compile(
@@ -6267,6 +6334,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         self._agent_cache: "OrderedDict[str, tuple]" = OrderedDict()
         self._agent_cache_lock = _threading.Lock()
 
+        # Item C: consecutive TERMINAL failures per session_key. A wedged
+        # session re-sends the same rejected message array every turn, so at
+        # QUARANTINE_THRESHOLD we move its context aside and start clean.
+        # Transient failures (429/5xx/timeout) deliberately do not count.
+        self._session_failure_tracker = SessionFailureTracker(
+            threshold=QUARANTINE_THRESHOLD
+        )
+
         # Conversation-scoped per-session state (/model, /model --once,
         # /reasoning, /fast overrides; per-turn sidecar notes; ephemeral
         # context pin; last-delivered voice-channel context) lives on
@@ -10984,6 +11059,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         Returns True if at least one adapter connected successfully.
         """
         logger.info("Starting Hermes Gateway...")
+        # Deployment provenance, logged before anything can fail: a long-lived
+        # gateway can outlive several commits, and "which code is actually
+        # running" must be answerable from the log alone. (Item D)
+        _log_deployed_commit_sha()
         # Enable faulthandler for stack dumps on freezes/crashes (#70344).
         # Falls back to a log file when sys.stderr is None (Windows VBS /
         # pythonw / detached service) — otherwise the gateway would die
@@ -18343,6 +18422,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # forgets what was just asked.  Persist the user turn so the
             # conversation is preserved. (#7100)
             agent_failed_early = bool(agent_result.get("failed"))
+            # Item C: a turn that did NOT fail proves the context is usable, so
+            # the consecutive-failure streak ends here. Without this reset the
+            # counter is cumulative and would eventually quarantine a healthy
+            # session that merely had three bad turns spread across a day.
+            if not agent_failed_early and session_key:
+                self._session_failure_tracker.record_success(session_key)
             hidden_reasoning_incomplete = _is_gateway_hidden_reasoning_incomplete_turn(
                 agent_result
             )
@@ -18396,12 +18481,35 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     session_entry.session_id,
                     agent_result.get("error", "malformed request payload"),
                 )
+                # Item C: a terminal payload failure is deterministic, so the
+                # NEXT turn re-sends the same poisoned array. Count consecutive
+                # occurrences and set the context aside at the threshold rather
+                # than letting the user retry into the same wall (11:05 →
+                # 12:20 on 2026-08-10 was this exact loop).
+                if session_key:
+                    _q_count = self._session_failure_tracker.record_terminal_failure(
+                        session_key
+                    )
+                    if self._session_failure_tracker.should_quarantine(session_key):
+                        _q_notice = await asyncio.to_thread(
+                            self._quarantine_wedged_session,
+                            session_key,
+                            session_entry.session_id,
+                        )
+                        if _q_notice:
+                            response = (response or "") + "\n\n" + _q_notice
             elif agent_failed_early:
                 logger.info(
                     "Transient agent failure in session %s — persisting user "
                     "message so conversation context is preserved on retry.",
                     session_entry.session_id,
                 )
+                # Explicitly NOT a quarantine signal: the context is fine, the
+                # network or the provider was not.
+                if session_key:
+                    self._session_failure_tracker.record_transient_failure(
+                        session_key
+                    )
             elif hidden_reasoning_incomplete:
                 logger.warning(
                     "Suppressing hidden-reasoning-only incomplete gateway turn "
@@ -23897,6 +24005,62 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             home_display,
         )
         return hashlib.sha256(repr(key_tuple).encode("utf-8")).hexdigest()
+
+    def _quarantine_wedged_session(
+        self, session_key: str, session_id: str
+    ) -> str:
+        """Set a wedged session's context aside and start a clean one.
+
+        Called after ``QUARANTINE_THRESHOLD`` CONSECUTIVE terminal failures.
+        Runs on a worker thread (blocking file I/O + a sync session-store
+        reset), so it must not touch the event loop.
+
+        Returns the one-line chat notice to append, or "" if nothing was done.
+        The old context is MOVED, never deleted: it is the only record of what
+        poisoned the message array.
+        """
+        try:
+            sessions_dir = getattr(
+                self.session_store, "sessions_dir", None
+            ) or (get_hermes_home() / "sessions")
+
+            result = quarantine_session_file(
+                session_id,
+                Path(sessions_dir),
+                reason="consecutive_terminal_failures",
+            )
+            if not result.quarantined:
+                # A failed move must not be dressed up as a success, and we
+                # must not start a clean context while the old one is still
+                # live — that would silently drop the user's history.
+                logger.error(
+                    "Not starting a clean context for session %s: quarantine "
+                    "did not complete (%s).",
+                    session_id, result.reason,
+                )
+                return ""
+
+            # Clear the streak first: if the reset below throws, we must not
+            # re-enter quarantine on every subsequent message.
+            self._session_failure_tracker.reset(session_key)
+
+            new_entry = self.session_store.reset_session(session_key)
+            self._evict_cached_agent(session_key)
+            self._clear_conversation_scope(
+                session_key, reason="terminal_failure_quarantine"
+            )
+            if new_entry is not None:
+                logger.warning(
+                    "Session %s quarantined; clean context is %s",
+                    session_id, new_entry.session_id,
+                )
+            return result.chat_line()
+        except Exception as exc:
+            logger.error(
+                "Session quarantine path failed for %s: %s",
+                session_id, exc, exc_info=True,
+            )
+            return ""
 
     def _evict_cached_agent(self, session_key: str) -> None:
         """Remove a cached agent for a session (called on /new, /model, etc).

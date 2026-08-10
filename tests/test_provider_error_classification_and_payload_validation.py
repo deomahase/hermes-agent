@@ -39,22 +39,20 @@ if REPO_ROOT not in sys.path:
 # --------------------------------------------------------------------------
 
 def _load_gateway_error_classifier():
-    """Exec just the provider-error classifier block out of gateway/run.py."""
-    path = os.path.join(REPO_ROOT, "gateway", "run.py")
-    with open(path, "r", encoding="utf-8") as fh:
-        src = fh.read()
+    """Import gateway.run for real and expose the classifier/renderer.
 
-    start = src.index("_GATEWAY_PROVIDER_POLICY_RE = re.compile(")
-    end = src.index("_GATEWAY_SECRET_PATTERNS = (")
-    block_a = src[start:end]
+    This used to exec a SOURCE SLICE of gateway/run.py delimited by regex
+    literals, to avoid importing the ~26k-line module. That coupling broke the
+    moment the renderer moved: the slice silently captured unrelated code and
+    every assertion failed inside an unrelated docstring, which looks like a
+    real regression but is purely a harness artifact.
 
-    start_b = src.index("_GATEWAY_HTTP_STATUS_RE = re.compile(")
-    end_b = src.index("_GATEWAY_PROVIDER_ERROR_SHAPE_RE = re.compile(")
-    block_b = src[start_b:end_b]
+    Import the module for real — same reasoning already applied to
+    ``_load_anthropic_validator`` below, and it exercises the real code path
+    including the ``gateway.error_envelope`` renderer seam.
+    """
+    import gateway.run as mod
 
-    mod = types.ModuleType("_gw_err")
-    mod.__dict__["re"] = re
-    exec(compile(block_a + "\n" + block_b, path, "exec"), mod.__dict__)
     return mod
 
 
