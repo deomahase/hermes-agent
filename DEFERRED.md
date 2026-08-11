@@ -24,8 +24,14 @@ human. **Caveat: item F cannot bootstrap itself** — a process must already be
 running code that contains it. The first restart onto `05df3319a9` still needs
 `/restart`; from there forward, self-restart is available.
 
-## 1. The running gateway does not contain the fix it was supposed to have (HIGH)
+### Historical detail — the five blocked paths (kept for the record)
 
+**NOTE (superseded):** the conclusion originally recorded below — that a
+restart "requires a shell whose process tree does not include the gateway" —
+was **WRONG**. See §0: the sanctioned in-process path is `/restart` →
+`request_restart(via_service=True)` → exit 75 → supervisor respawn. The five
+blocked paths are kept because the *blocks* are real and worth knowing; the
+inference drawn from them was not.
 
 Item 1 (restart + verify the startup SHA banner) **could not be completed from
 inside the gateway process**. Five distinct paths were attempted; every one is
@@ -119,3 +125,33 @@ Phase 1 step 3. Worth a rotation config.
 real function is `_redact_gateway_user_facing_secrets`. Corrected while
 rewriting that docstring for item A, since leaving it would have propagated a
 false reference into the new code.
+
+## 5. UNVERIFIED: item E's `running_stale` runtime-status mirror (LOW)
+
+Item E's drift watcher does two things on detection. Only ONE is verified:
+
+- **Log warning — VERIFIED in production.** Live process (PID 67415, loaded
+  `f522d266ed`) emitted this at 18:44:09,550 on 2026-08-10, exactly one tick
+  (1800s) after startup, against a deliberately advanced on-disk HEAD:
+
+  > `Deployment drift: this gateway is running f522d266ed but the on-disk HEAD
+  > is now 4967f55aa2. The newer code is NOT loaded and will not be until the
+  > gateway restarts.`
+
+- **`write_runtime_status(gateway_state="running_stale")` — NOT VERIFIED.**
+  The watcher calls this alongside the warning, wrapped in a `try/except` that
+  swallows failures by design (a status write must never take the gateway
+  down). I looked for the resulting state at
+  `~/.hermes/state/gateway.status.json` and the file was not at that path, so I
+  could not confirm the flip actually lands. **The call site is untested and
+  its effect unobserved** — it may write elsewhere, may silently no-op, or may
+  work fine. Unknown, not assumed.
+
+To close this: find the real status path (`gateway/status.py`
+`write_runtime_status`), re-run the drift scenario, and assert
+`gateway_state == "running_stale"` — plus assert it returns to `running` after
+a reload, or the flag is a one-way latch that gets stale itself.
+
+Impact is low: the log warning is the primary signal and works. The mirror only
+affects whether `hermes status` / the dashboard surface staleness without log
+archaeology.
