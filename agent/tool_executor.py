@@ -32,6 +32,7 @@ from agent.display import (
     redact_tool_args_for_display as _redact_tool_args_for_display,
     _detect_tool_failure,
 )
+from agent.session_spill import persistence_failure_is_fatal
 from agent.tool_dispatch_helpers import (
     _is_destructive_command,
     _is_multimodal_tool_result,
@@ -1603,7 +1604,9 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
     # Resolve the context-scaled tool-output budget once per turn.
     _tool_budget = _budget_for_agent(agent)
     for i, tool_call in enumerate(assistant_message.tool_calls, 1):
-        if getattr(agent, "_incremental_persistence_failed", False):
+        if getattr(agent, "_incremental_persistence_failed", False) and (
+            persistence_failure_is_fatal(agent)
+        ):
             return
         # SAFETY: check interrupt BEFORE starting each tool.
         # If the user sent "stop" during a previous tool's execution,
@@ -2367,7 +2370,9 @@ def execute_tool_calls_segmented(agent, assistant_message, messages: list, effec
         segments = _plan_tool_batch_segments(assistant_message.tool_calls, execution_cwd=_exec_cwd)
 
     for kind, calls in segments:
-        if getattr(agent, "_incremental_persistence_failed", False):
+        if getattr(agent, "_incremental_persistence_failed", False) and (
+            persistence_failure_is_fatal(agent)
+        ):
             return
         segment_message = SimpleNamespace(tool_calls=list(calls))
         if kind == "parallel":
@@ -2381,7 +2386,9 @@ def execute_tool_calls_segmented(agent, assistant_message, messages: list, effec
                 finalize=False,
             )
 
-        if getattr(agent, "_incremental_persistence_failed", False):
+        if getattr(agent, "_incremental_persistence_failed", False) and (
+            persistence_failure_is_fatal(agent)
+        ):
             return
 
     # ── Whole-turn finalize (budget + /steer) ─────────────────────────

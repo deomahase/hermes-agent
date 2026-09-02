@@ -38,6 +38,10 @@ from agent.conversation_compression import (
 from agent.context_engine import automatic_compaction_status_message
 from agent.display import KawaiiSpinner
 from agent.error_classifier import FailoverReason, classify_api_error
+from agent.session_spill import (
+    handle_nonfatal_persistence_failure,
+    persistence_failure_is_fatal,
+)
 from agent.turn_context import (
     _compression_warrants_another_preflight_pass,
     build_turn_context,
@@ -6517,10 +6521,20 @@ def run_conversation(
                     # run side-effecting tools from state that exists only in
                     # this process. Breaking also avoids retrying the same
                     # unpersisted turn until the iteration budget is exhausted.
-                    _turn_exit_reason = "session_persistence_failed"
-                    final_response = ""
-                    failed = True
-                    break
+                    #
+                    # Exception: unattended surfaces (cron) have no human to
+                    # re-send the turn, so this hard stop kills the whole job
+                    # over a survivable storage fault. There we spill the
+                    # transcript and continue — losing one transcript beats
+                    # losing the job.
+                    if persistence_failure_is_fatal(agent):
+                        _turn_exit_reason = "session_persistence_failed"
+                        final_response = ""
+                        failed = True
+                        break
+                    handle_nonfatal_persistence_failure(
+                        agent, messages, reason="tool_call_turn_append_failed"
+                    )
 
                 # A UI must never observe an assistant/tool-call row that is
                 # still only an ephemeral in-memory projection. Emit interim
@@ -6546,10 +6560,17 @@ def run_conversation(
                     # A tool result could not be made canonical. Do not send
                     # the in-memory result back to the model or project any
                     # later events from this turn.
-                    _turn_exit_reason = "session_persistence_failed"
-                    final_response = ""
-                    failed = True
-                    break
+                    #
+                    # Unattended surfaces (cron) survive this instead: see the
+                    # tool-call persistence branch above.
+                    if persistence_failure_is_fatal(agent):
+                        _turn_exit_reason = "session_persistence_failed"
+                        final_response = ""
+                        failed = True
+                        break
+                    handle_nonfatal_persistence_failure(
+                        agent, messages, reason="tool_result_append_failed"
+                    )
 
                 if agent._tool_guardrail_halt_decision is not None:
                     decision = agent._tool_guardrail_halt_decision
